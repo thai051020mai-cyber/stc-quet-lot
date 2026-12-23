@@ -1,0 +1,157 @@
+<!doctype html>
+<!-- 2.10.0: trang chụp phiếu nhập kho, mở trong Telegram (Mini App). Trang tĩnh: không khóa, không dữ liệu kho, không tên nhà cung cấp, không gọi STC.
+     Đọc chữ chạy trên điện thoại (doc-chu.js), ảnh không gửi đi đâu. Chỉ gửi chữ + tọa độ về bot bằng Telegram.WebApp.sendData (tối đa 4096 byte).
+     Lọc tên hàng, số kg, số bao làm ở máy bot (doc-phieu/doc_phieu.py). -->
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Chụp phiếu nhập kho</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--bg:var(--tg-theme-bg-color,#fff);--text:var(--tg-theme-text-color,#17212b);--hint:var(--tg-theme-hint-color,#6d7883);--card:var(--tg-theme-secondary-bg-color,#eef1f4);--btn:var(--tg-theme-button-color,#2481cc);--btnt:var(--tg-theme-button-text-color,#fff);--red:var(--tg-theme-destructive-text-color,#c62828)}
+*{box-sizing:border-box}
+body{margin:0;padding:16px 16px 32px;background:var(--bg);color:var(--text);font:16px/1.45 system-ui,-apple-system,Roboto,sans-serif}
+h1{font-size:18px;margin:0 0 4px}p{margin:8px 0}
+button,input{font:inherit;border:0;border-radius:10px;min-height:48px;width:100%}
+button{cursor:pointer;background:var(--card);color:var(--text);padding:0 16px;margin-top:10px}
+button.main{background:var(--btn);color:var(--btnt);font-weight:600;min-height:56px;font-size:18px}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid var(--btn);outline-offset:2px}
+input{background:var(--card);color:var(--text);padding:0 14px}
+label{display:block;margin:14px 0 4px;font-weight:600}
+.hint{color:var(--hint)}.bad{color:var(--red)}
+#may{font-size:14px;min-height:20px}
+#anh{display:block;max-width:100%;max-height:52vh;margin:12px auto 0;border-radius:10px}
+#thanh{height:8px;border-radius:4px;background:var(--card);overflow:hidden;margin-top:12px}#thanh i{display:block;height:100%;width:0;background:var(--btn);transition:width .2s}
+#tin{font-weight:600}
+summary{min-height:48px;display:flex;align-items:center;color:var(--hint);cursor:pointer}
+#chu{white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;background:var(--card);border-radius:10px;padding:12px;margin:0;max-height:40vh;overflow:auto}
+#cam{position:fixed;inset:0;background:#000;color:#fff;z-index:2}
+#video{width:100%;height:calc(100% - 104px);object-fit:contain;display:block}
+#khung{position:absolute;left:50%;top:calc(50% - 52px);height:min(calc(100% - 170px),130vw);aspect-ratio:1/1.35;max-width:92%;transform:translate(-50%,-50%);border:3px solid #fff;border-radius:12px;pointer-events:none}
+#nhac{position:absolute;left:12px;right:12px;top:12px;text-align:center;text-shadow:0 1px 3px #000}
+#bar{position:absolute;left:0;right:0;bottom:0;display:grid;grid-template-columns:1fr 84px 1fr;align-items:center;padding:12px 16px calc(12px + env(safe-area-inset-bottom));background:rgba(0,0,0,.6)}
+#bar button{margin:0;width:auto;justify-self:start;background:none;color:#fff}
+#bar #chup{width:72px;height:72px;min-height:72px;border-radius:50%;background:#fff;border:5px solid #9aa5b1;padding:0;justify-self:center}
+#chup:disabled{opacity:.4}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>Chụp phiếu nhập kho</h1>
+<p id="may" class="hint" role="status">Đang chuẩn bị bộ đọc chữ…</p>
+<section id="dau">
+<button id="mo" class="main">Mở camera chụp phiếu</button>
+<button id="chon">Chọn ảnh có sẵn</button>
+<p class="hint">Đặt phiếu phẳng, đủ sáng, thấy hết các cột. Ảnh không gửi đi đâu, chỉ gửi chữ về bot.</p>
+</section>
+<input id="tep" type="file" accept="image/*" hidden>
+<section id="sau" hidden>
+<canvas id="anh" role="img" aria-label="Ảnh phiếu vừa chụp"></canvas>
+<div id="thanh"><i></i></div>
+<p id="tin" role="status"></p>
+<div id="xong" hidden>
+<label for="ghi">Quy cách, kệ (không bắt buộc)</label>
+<input id="ghi" maxlength="200" autocomplete="off" placeholder="quy cách 25kg/bao, kệ C1-01: 1000kg">
+<button id="gui" class="main">Gửi về bot</button>
+<details><summary>Xem chữ đọc được</summary><pre id="chu"></pre></details>
+</div>
+<button id="lai">Chụp lại</button>
+</section>
+<div id="cam" hidden>
+<video id="video" playsinline muted autoplay></video><div id="khung"></div>
+<div id="nhac">Đưa phiếu vừa khung, giữ chắc tay rồi chụp</div>
+<div id="bar"><button id="dong">Đóng</button><button id="chup" aria-label="Chụp"></button><span></span></div>
+</div>
+<script>
+(() => {
+  const tg = window.Telegram?.WebApp, $ = id => document.getElementById(id), MAX = 4096, CANH = 2000; // cỡ ảnh tối đa giống bộ đọc trên Dell
+  const goc = location.href.split(/[?#]/)[0], anh = $('anh'), ctx = anh.getContext('2d', { willReadFrequently: true });
+  let may = null, sanSang = false, stream = null, luot = 0, goi = '';
+  const buzz = k => { try { tg.HapticFeedback.notificationOccurred(k); } catch {} };
+  const bytes = s => new TextEncoder().encode(s).length;
+  const tin = (chu, xau) => { $('tin').textContent = chu; $('tin').className = xau ? 'bad' : ''; };
+  const thanh = pt => { $('thanh').hidden = pt === null; $('thanh').firstElementChild.style.width = (pt || 0) + '%'; };
+  const dich = () => JSON.stringify({ v: 1, t: 'phieu', c: $('ghi').value.trim(), d: goi });
+
+  function khoiDong() {
+    try { may = new Worker(goc.replace(/[^/]*$/, '') + 'doc-chu.js', { type: 'module' }); } catch { return hong('trình duyệt cũ'); }
+    may.onerror = () => hong('không nạp được doc-chu.js');
+    may.onmessage = ({ data: d }) => {
+      if (d.type === 'tai') $('may').textContent = `Đang chuẩn bị bộ đọc chữ ${d.phan_tram}%. Lần đầu tải khoảng 40 MB.`;
+      if (d.type === 'san-sang') { sanSang = true; $('may').textContent = 'Bộ đọc chữ đã sẵn sàng.'; if (luot) tin('Đang tìm chữ trên phiếu…'); }
+      if (d.type === 'doc' && luot) { tin(`Đang đọc chữ ${d.xong}/${d.tong}`); thanh(10 + 90 * d.xong / d.tong); }
+      if (d.type === 'loi') { console.warn(d.chu); if (d.luc === 'khoi-dong') return hong(d.chu); if (d.ma === luot) { thanh(null); tin('Chưa đọc được ảnh này. Bấm Chụp lại.', true); } }
+      if (d.type === 'xong' && d.ma === luot) ketQua(d);
+    };
+    may.postMessage({ type: 'khoi-dong' });
+  }
+  function hong(vi) {
+    sanSang = false; thanh(null);
+    $('may').className = 'bad'; $('may').textContent = `Chưa chạy được bộ đọc chữ (${vi}). Kiểm tra mạng rồi đóng mở lại trang, hoặc gửi thẳng ảnh phiếu vào khung chat của bot.`;
+    if (luot) tin('');
+  }
+
+  function doc(nguon, w, h) {
+    const k = Math.min(1, CANH / Math.max(w, h)); anh.width = Math.round(w * k); anh.height = Math.round(h * k);
+    ctx.imageSmoothingQuality = 'high'; ctx.drawImage(nguon, 0, 0, anh.width, anh.height);
+    dongCam(); // sau khi đã lấy khung hình, tắt trước thì ảnh trắng
+    const image = ctx.getImageData(0, 0, anh.width, anh.height);
+    luot++; goi = ''; $('dau').hidden = true; $('sau').hidden = false; $('xong').hidden = true; thanh(3);
+    tin(sanSang ? 'Đang tìm chữ trên phiếu…' : 'Đã chụp. Chờ bộ đọc chữ tải xong…');
+    may?.postMessage({ type: 'doc', ma: luot, image }, [image.data.buffer]);
+  }
+  function ketQua(d) {
+    thanh(null);
+    if (d.xoay) { const c = document.createElement('canvas'); c.width = anh.height; c.height = anh.width; const g = c.getContext('2d'); g.translate(c.width / 2, c.height / 2); g.rotate(d.xoay * Math.PI / 180); g.drawImage(anh, -anh.width / 2, -anh.height / 2); anh.width = c.width; anh.height = c.height; ctx.drawImage(c, 0, 0); }
+    ctx.lineWidth = Math.max(2, anh.width / 600);
+    d.o.forEach(({ b, s }) => { ctx.strokeStyle = s < 0.8 ? '#e53935' : '#1b9e4b'; ctx.beginPath(); b.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.closePath(); ctx.stroke(); });
+    if (!d.o.length) { buzz('error'); return tin('Không thấy chữ nào trên ảnh. Bấm Chụp lại.', true); }
+    goi = d.goi; $('chu').textContent = d.o.map(x => x.t).join('\n');
+    if (d.xau) { buzz('warning'); tin(`Đọc được ${d.o.length} dòng chữ, nhưng ${d.xau}. Nên chụp lại.`, true); }
+    else { buzz('success'); tin(`Đọc được ${d.o.length} dòng chữ. Bấm Gửi, bot lọc tên hàng và số kg.`); }
+    $('gui').textContent = d.xau ? 'Vẫn gửi về bot' : 'Gửi về bot'; $('xong').hidden = false;
+  }
+
+  function dongCam() { stream?.getTracks().forEach(t => t.stop()); stream = null; $('video').srcObject = null; $('cam').hidden = true; }
+  async function moCam() {
+    dongCam();
+    try {
+      const co = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } } });
+      stream = co; $('chup').disabled = false; $('cam').hidden = false; $('video').srcObject = co; await $('video').play();
+      co.getVideoTracks()[0].applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+    } catch { dongCam(); $('tep').setAttribute('capture', 'environment'); $('tep').click(); } // máy chặn camera trong trang: dùng app Máy ảnh
+  }
+  async function chup() {
+    const v = $('video'); if (!stream || !v.videoWidth) return;
+    $('chup').disabled = true; const cua = stream;
+    // Chụp ảnh thật thì nét hơn khung hình video; máy không hỗ trợ hoặc quá 4 giây thì lấy khung hình.
+    let bmp = null;
+    try { bmp = await Promise.race([new ImageCapture(cua.getVideoTracks()[0]).takePhoto().then(b => createImageBitmap(b)), new Promise((_, no) => setTimeout(no, 4000))]); } catch {}
+    if (stream !== cua) return;
+    if (bmp && bmp.width * bmp.height > v.videoWidth * v.videoHeight) doc(bmp, bmp.width, bmp.height); else doc(v, v.videoWidth, v.videoHeight);
+  }
+  $('mo').addEventListener('click', moCam);
+  $('chup').addEventListener('click', chup);
+  $('dong').addEventListener('click', dongCam);
+  $('chon').addEventListener('click', () => { $('tep').removeAttribute('capture'); $('tep').click(); });
+  $('lai').addEventListener('click', () => { luot++; $('sau').hidden = true; $('dau').hidden = false; moCam(); });
+  $('tep').addEventListener('change', async e => {
+    const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+    try { const b = await createImageBitmap(f); doc(b, b.width, b.height); } catch { $('sau').hidden = false; thanh(null); tin('Không mở được tệp này. Chọn ảnh JPG hoặc PNG.', true); }
+  });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) dongCam(); });
+  $('gui').addEventListener('click', () => {
+    if (!goi) return;
+    const s = dich();
+    if (bytes(s) > MAX) return tin('Phiếu nhiều chữ quá mức một lần gửi. Chụp sát phần bảng hàng rồi gửi lại, hoặc gửi thẳng ảnh vào khung chat của bot.', true);
+    if (!tg?.sendData || !tg.initData && tg.platform === 'unknown') return tin('Mở trang này bằng nút Chụp phiếu trong bot thì mới gửi được.', true);
+    try { tg.sendData(s); } catch { tin('Không gửi được. Mở lại trang bằng nút Chụp phiếu trong bot.', true); }
+  });
+  try { tg.ready(); tg.expand(); } catch {}
+  khoiDong();
+})();
+</script>
+</body>
+</html>

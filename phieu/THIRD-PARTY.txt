@@ -1,0 +1,7 @@
+doc-chu.js gồm (dựng từ quet-phieu/build):
+  @paddleocr/paddleocr-js 0.4.2, https://github.com/PaddlePaddle/PaddleOCR, Apache-2.0
+  onnxruntime-web 1.31.1, https://github.com/microsoft/onnxruntime, MIT
+  @techstark/opencv-js 4.10.0, https://github.com/TechStark/opencv-js, Apache-2.0 (OpenCV: Apache-2.0)
+  clipper-lib 6.4.2, BSL-1.0; js-yaml 4, MIT; fflate 0.8.4, MIT
+ort-wasm-simd-threaded.wasm, .mjs: bản nguyên của onnxruntime-web 1.31.1, MIT
+det.tar, rec.tar: model PP-OCRv6 small của gói rapidocr 3.10.1, https://github.com/RapidAI/RapidOCR, Apache-2.0, đóng gói lại kèm file cấu hình
