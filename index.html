@@ -1,0 +1,101 @@
+<!doctype html>
+<!-- 2.9.0: trang quét LOT cần chuyển vị trí, mở trong Telegram (Mini App). Trang tĩnh: không khóa, không dữ liệu kho, không gọi STC.
+     Chỉ gửi danh sách mã đã quét về bot bằng Telegram.WebApp.sendData (tối đa 4096 byte). -->
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Quét LOT chuyển vị trí</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--bg:var(--tg-theme-bg-color,#fff);--text:var(--tg-theme-text-color,#17212b);--hint:var(--tg-theme-hint-color,#6d7883);--card:var(--tg-theme-secondary-bg-color,#eef1f4);--btn:var(--tg-theme-button-color,#2481cc);--btnt:var(--tg-theme-button-text-color,#fff);--red:var(--tg-theme-destructive-text-color,#c62828)}
+*{box-sizing:border-box}
+body{margin:0;padding:16px 16px 32px;background:var(--bg);color:var(--text);font:16px/1.45 system-ui,-apple-system,Roboto,sans-serif}
+h2{font-size:15px;margin:22px 0 8px;font-weight:600}
+button,input{font:inherit;border:0;border-radius:10px;min-height:48px}
+button{cursor:pointer;background:var(--card);color:var(--text);padding:0 16px}
+button.main{background:var(--btn);color:var(--btnt);font-weight:600;width:100%;min-height:56px;font-size:18px}
+button:focus-visible,input:focus-visible{outline:2px solid var(--btn);outline-offset:2px}
+.row{display:flex;gap:8px}.row input{flex:1;min-width:0;background:var(--card);color:var(--text);padding:0 14px;text-transform:uppercase}
+#note{min-height:24px;margin:10px 0 0;color:var(--hint)}#note.bad{color:var(--red)}
+ul{list-style:none;margin:0;padding:0}
+li{display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--card);font-variant-numeric:tabular-nums}
+li span{flex:1;overflow-wrap:anywhere}li i{font-style:normal;color:var(--hint);min-width:28px}
+li button{background:none;color:var(--red);min-width:48px;padding:0}
+#clear{background:none;color:var(--red);padding:0}
+.head{display:flex;justify-content:space-between;align-items:center;margin-top:12px}.head h2{margin:0}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h2>Block đích</h2>
+<div class="row"><input id="block" aria-label="Block đích" placeholder="Ví dụ A2-05" autocomplete="off" autocapitalize="characters" maxlength="10"><button id="scanBlock">Quét tem kệ</button></div>
+<h2>LOT cần chuyển</h2>
+<button id="scanLot" class="main">Quét LOT</button>
+<p id="note" role="status">Camera mở liên tục. Máy rung mỗi khi nhận một LOT, quét xong thì đóng camera.</p>
+<button id="reuse" hidden></button>
+<div class="head" id="head" hidden><h2 id="count"></h2><button id="clear">Xóa hết</button></div>
+<ul id="list"></ul>
+<button id="send" class="main" style="margin-top:20px" hidden></button>
+<script>
+(() => {
+  const tg = window.Telegram?.WebApp, $ = id => document.getElementById(id), KEY = 'quet-lot-v1', MAX = 4096;
+  const BLOCK = /^[A-Z]{1,3}\d{1,2}-\d{1,3}$/, LOT = /^(?=.*\d)[A-Z0-9][A-Z0-9._\/-]{5,39}$/i;
+  let lots = [], old = [], last = '', lastAt = 0;
+  const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } };
+  const save = sent => { try { localStorage.setItem(KEY, JSON.stringify({ lots, sent })); } catch {} };
+  const block = () => $('block').value.trim().toUpperCase();
+  const payload = () => JSON.stringify({ v: 1, t: 'chuyenvitri', b: block(), l: lots });
+  const bytes = text => new TextEncoder().encode(text).length;
+  const note = (text, bad) => { $('note').textContent = text; $('note').className = bad ? 'bad' : ''; };
+  const buzz = kind => { try { tg.HapticFeedback.notificationOccurred(kind); } catch {} };
+
+  function draw() {
+    $('head').hidden = !lots.length; $('count').textContent = `${lots.length} LOT đã quét`;
+    $('reuse').hidden = !old.length || !!lots.length; $('reuse').textContent = `Dùng lại ${old.length} LOT của lần gửi trước`;
+    $('list').replaceChildren(...lots.map((lot, i) => {
+      const li = document.createElement('li'), n = document.createElement('i'), s = document.createElement('span'), x = document.createElement('button');
+      n.textContent = i + 1; s.textContent = lot; x.textContent = 'Bỏ'; x.setAttribute('aria-label', `Bỏ LOT ${lot}`);
+      x.addEventListener('click', () => { lots = lots.filter(l => l !== lot); save(false); draw(); });
+      li.append(n, s, x); return li;
+    }).reverse());
+    $('send').hidden = !lots.length || !BLOCK.test(block()); $('send').textContent = `Gửi ${lots.length} LOT sang ${block()}`;
+  }
+  // Camera thấy cùng một tem nhiều lần mỗi giây: bỏ qua lặp lại trong 2,5 giây.
+  const repeated = text => { const now = Date.now(), same = text === last && now - lastAt < 2500; if (!same || text === last) { last = text; lastAt = now; } return same; };
+
+  function addLot(raw) {
+    const text = String(raw || '').trim(); if (!text || repeated(text)) return;
+    if (BLOCK.test(text.toUpperCase())) { buzz('error'); return note(`${text} là tem kệ, không phải LOT.`, true); }
+    if (!LOT.test(text)) { buzz('error'); return note(`Mã không giống mã LOT: ${text.slice(0, 40)}`, true); }
+    if (lots.some(l => l.toUpperCase() === text.toUpperCase())) { buzz('warning'); return note(`LOT ${text} đã quét rồi.`); }
+    lots.push(text);
+    if (bytes(payload()) > MAX - 16) { lots.pop(); buzz('error'); return note(`Đã đủ ${lots.length} LOT cho một lần gửi. Gửi lượt này rồi quét tiếp.`, true); }
+    old = []; save(false); buzz('success'); note(`Vừa nhận LOT ${text}.`); draw();
+  }
+  function openCamera(text, onCode) {
+    if (!tg?.showScanQrPopup || !tg.isVersionAtLeast('6.4') || ['tdesktop', 'macos', 'weba', 'webk', 'web', 'unknown'].includes(tg.platform)) return note('Camera chỉ mở được trong Telegram trên điện thoại.', true);
+    last = ''; try { tg.showScanQrPopup({ text }, onCode); } catch { note('Không mở được camera. Đóng trang rồi mở lại từ bot.', true); }
+  }
+  $('scanLot').addEventListener('click', () => openCamera('Quét lần lượt từng tem LOT. Xong thì đóng camera.', code => { addLot(code); return false; }));
+  $('scanBlock').addEventListener('click', () => openCamera('Quét tem block đích trên kệ.', code => {
+    const text = String(code || '').trim().toUpperCase();
+    if (!BLOCK.test(text)) { if (!repeated(text)) { buzz('error'); note(`Không phải tem kệ: ${text.slice(0, 40)}`, true); } return false; }
+    $('block').value = text; buzz('success'); note(`Block đích: ${text}.`); draw(); return true;
+  }));
+  $('block').addEventListener('input', draw);
+  $('clear').addEventListener('click', () => { lots = []; save(false); note('Đã xóa danh sách.'); draw(); });
+  $('reuse').addEventListener('click', () => { lots = old; old = []; save(false); draw(); });
+  $('send').addEventListener('click', () => {
+    if (!lots.length || !BLOCK.test(block())) return;
+    save(true);
+    try { tg.sendData(payload()); } catch { save(false); note('Không gửi được. Mở trang này bằng nút Quét LOT trong bot.', true); }
+  });
+  const kept = load(); if (Array.isArray(kept.lots)) kept.sent ? old = kept.lots : lots = kept.lots;
+  try { tg.ready(); tg.expand(); } catch {}
+  draw();
+})();
+</script>
+</body>
+</html>
