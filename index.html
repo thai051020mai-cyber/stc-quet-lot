@@ -1,5 +1,6 @@
 <!doctype html>
 <!-- 2.9.0: trang quét LOT cần chuyển vị trí, mở trong Telegram (Mini App). Trang tĩnh: không khóa, không dữ liệu kho, không gọi STC.
+     Camera chạy ngay trong trang (2.9.2). zxing-reader.js, zxing_reader.wasm: thư viện đọc QR zxing-wasm 3.1.9 (MIT), để cùng thư mục.
      Chỉ gửi danh sách mã đã quét về bot bằng Telegram.WebApp.sendData (tối đa 4096 byte). -->
 <html lang="vi">
 <head>
@@ -8,6 +9,7 @@
 <meta name="robots" content="noindex">
 <title>Quét LOT chuyển vị trí</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="zxing-reader.js"></script>
 <style>
 :root{--bg:var(--tg-theme-bg-color,#fff);--text:var(--tg-theme-text-color,#17212b);--hint:var(--tg-theme-hint-color,#6d7883);--card:var(--tg-theme-secondary-bg-color,#eef1f4);--btn:var(--tg-theme-button-color,#2481cc);--btnt:var(--tg-theme-button-text-color,#fff);--red:var(--tg-theme-destructive-text-color,#c62828)}
 *{box-sizing:border-box}
@@ -25,6 +27,17 @@ li span{flex:1;overflow-wrap:anywhere}li i{font-style:normal;color:var(--hint);m
 li button{background:none;color:var(--red);min-width:48px;padding:0}
 #clear{background:none;color:var(--red);padding:0}
 .head{display:flex;justify-content:space-between;align-items:center;margin-top:12px}.head h2{margin:0}
+#cam{position:fixed;inset:0;background:#000;color:#fff;z-index:2}
+#video{width:100%;height:100%;object-fit:cover;display:block}
+#aim{position:absolute;left:50%;top:44%;width:70vmin;height:70vmin;transform:translate(-50%,-50%);border:3px solid #fff;border-radius:18px;box-shadow:0 0 0 200vmax rgba(0,0,0,.35);pointer-events:none}
+#aim.ok{border-color:#4ade80}
+#hint{position:absolute;left:16px;top:16px;max-width:42%;font-size:15px;text-shadow:0 1px 3px #000}
+#toasts{position:absolute;right:12px;top:12px;width:min(56%,260px);display:flex;flex-direction:column;gap:6px;pointer-events:none}
+.toast{padding:8px 12px;border-radius:10px;background:#1b7f3b;font-size:14px;line-height:1.35;overflow-wrap:anywhere}
+.toast.dup{background:#8a5a00}.toast.bad{background:#b3261e}.toast b{display:block;font-size:16px}
+#bar{position:absolute;left:0;right:0;bottom:0;display:flex;align-items:center;gap:12px;padding:14px 16px calc(14px + env(safe-area-inset-bottom));background:rgba(0,0,0,.6)}
+#camCount{flex:1;font-size:18px;font-weight:600}
+#done{background:#fff;color:#17212b;font-weight:600;min-width:112px}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -33,11 +46,16 @@ li button{background:none;color:var(--red);min-width:48px;padding:0}
 <div class="row"><input id="block" aria-label="Block đích" placeholder="Ví dụ A2-05" autocomplete="off" autocapitalize="characters" maxlength="10"><button id="scanBlock">Quét tem kệ</button></div>
 <h2>LOT cần chuyển</h2>
 <button id="scanLot" class="main">Quét LOT</button>
-<p id="note" role="status">Camera mở liên tục. Máy rung mỗi khi nhận một LOT, quét xong thì đóng camera.</p>
+<p id="note" role="status">Camera mở suốt. Quét được LOT nào thì hiện thông báo LOT đó ở góc phải trên.</p>
 <button id="reuse" hidden></button>
 <div class="head" id="head" hidden><h2 id="count"></h2><button id="clear">Xóa hết</button></div>
 <ul id="list"></ul>
 <button id="send" class="main" style="margin-top:20px" hidden></button>
+<div id="cam" hidden>
+<video id="video" playsinline muted autoplay></video><div id="aim"></div>
+<div id="hint"></div><div id="toasts" role="status" aria-live="polite"></div>
+<div id="bar"><span id="camCount"></span><button id="done">Xong</button></div>
+</div>
 <script>
 (() => {
   const tg = window.Telegram?.WebApp, $ = id => document.getElementById(id), KEY = 'quet-lot-v1', MAX = 4096;
@@ -65,25 +83,73 @@ li button{background:none;color:var(--red);min-width:48px;padding:0}
   // Camera thấy cùng một tem nhiều lần mỗi giây: bỏ qua lặp lại trong 2,5 giây.
   const repeated = text => { const now = Date.now(), same = text === last && now - lastAt < 2500; if (!same || text === last) { last = text; lastAt = now; } return same; };
 
+  // Thông báo nhỏ góc phải trên, tự mất sau 2 giây, camera vẫn chạy.
+  function say(kind, title, text) {
+    buzz({ ok: 'success', dup: 'warning', bad: 'error' }[kind]);
+    const box = document.createElement('div'), b = document.createElement('b');
+    box.className = `toast ${kind}`; b.textContent = text; box.append(`${kind === 'ok' ? '✓ ' : ''}${title}`, b);
+    $('toasts').prepend(box); while ($('toasts').children.length > 3) $('toasts').lastChild.remove();
+    setTimeout(() => box.remove(), 2000);
+    if (kind === 'ok') { $('aim').className = 'ok'; setTimeout(() => { $('aim').className = ''; }, 300); }
+    $('camCount').textContent = mode === 'lot' ? `Đã quét ${lots.length} LOT` : '';
+    note(`${title}: ${text}`, kind === 'bad');
+  }
   function addLot(raw) {
     const text = String(raw || '').trim(); if (!text || repeated(text)) return;
-    if (BLOCK.test(text.toUpperCase())) { buzz('error'); return note(`${text} là tem kệ, không phải LOT.`, true); }
-    if (!LOT.test(text)) { buzz('error'); return note(`Mã không giống mã LOT: ${text.slice(0, 40)}`, true); }
-    if (lots.some(l => l.toUpperCase() === text.toUpperCase())) { buzz('warning'); return note(`LOT ${text} đã quét rồi.`); }
+    if (BLOCK.test(text.toUpperCase())) { return void say('bad', 'Đây là tem kệ, không phải LOT', text); }
+    if (!LOT.test(text)) { return void say('bad', 'Mã không giống mã LOT', text.slice(0, 40)); }
+    if (lots.some(l => l.toUpperCase() === text.toUpperCase())) { return void say('dup', 'LOT này đã quét rồi', text); }
     lots.push(text);
-    if (bytes(payload()) > MAX - 16) { lots.pop(); buzz('error'); return note(`Đã đủ ${lots.length} LOT cho một lần gửi. Gửi lượt này rồi quét tiếp.`, true); }
-    old = []; save(false); buzz('success'); note(`Vừa nhận LOT ${text}.`); draw();
+    if (bytes(payload()) > MAX - 16) { lots.pop(); return void say('bad', 'Đã đủ LOT cho một lần gửi. Gửi lượt này rồi quét tiếp', text); }
+    old = []; save(false); draw(); return void say('ok', 'Quét thành công', text);
   }
-  function openCamera(text, onCode) {
-    if (!tg?.showScanQrPopup || !tg.isVersionAtLeast('6.4') || ['tdesktop', 'macos', 'weba', 'webk', 'web', 'unknown'].includes(tg.platform)) return note('Camera chỉ mở được trong Telegram trên điện thoại.', true);
-    last = ''; try { tg.showScanQrPopup({ text }, onCode); } catch { note('Không mở được camera. Đóng trang rồi mở lại từ bot.', true); }
+  function addBlock(raw) {
+    const text = String(raw || '').trim().toUpperCase(); if (!text || repeated(text)) return;
+    if (!BLOCK.test(text)) return void say('bad', 'Không phải tem kệ', text.slice(0, 40));
+    $('block').value = text; say('ok', 'Block đích', text); draw(); setTimeout(stopCamera, 700);
   }
-  $('scanLot').addEventListener('click', () => openCamera('Quét lần lượt từng tem LOT. Xong thì đóng camera.', code => { addLot(code); return false; }));
-  $('scanBlock').addEventListener('click', () => openCamera('Quét tem block đích trên kệ.', code => {
-    const text = String(code || '').trim().toUpperCase();
-    if (!BLOCK.test(text)) { if (!repeated(text)) { buzz('error'); note(`Không phải tem kệ: ${text.slice(0, 40)}`, true); } return false; }
-    $('block').value = text; buzz('success'); note(`Block đích: ${text}.`); draw(); return true;
-  }));
+
+  let mode = '', stream = null, run = 0;
+  const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const zx = window.ZXingWASM; if (zx) zx.prepareZXingModule({ overrides: { locateFile: file => new URL(file, location.href.split(/[?#]/)[0]).href } });
+
+  // Chỉ đọc vùng trong khung ngắm, và lấy mã gần tâm nhất: không nhận nhầm tem của thùng bên cạnh.
+  async function readFrame() {
+    const v = $('video'), w = v.videoWidth, h = v.videoHeight; if (!w || !h) return '';
+    const box = $('aim').getBoundingClientRect(), W = v.clientWidth, H = v.clientHeight, scale = Math.max(W / w, H / h);
+    const side = Math.min(box.width / scale, w, h), x = w / 2 + (box.left + box.width / 2 - W / 2) / scale - side / 2, y = h / 2 + (box.top + box.height / 2 - H / 2) / scale - side / 2;
+    const size = Math.min(900, Math.round(side)); canvas.width = canvas.height = size;
+    ctx.drawImage(v, Math.max(0, Math.min(x, w - side)), Math.max(0, Math.min(y, h - side)), side, side, 0, 0, size, size);
+    const found = await zx.readBarcodes(ctx.getImageData(0, 0, size, size), { formats: ['QRCode'], tryHarder: true, maxNumberOfSymbols: 6 });
+    const far = c => Math.hypot(['topLeft', 'topRight', 'bottomLeft', 'bottomRight'].reduce((s, k) => s + c.position[k].x, 0) / 4 - size / 2, ['topLeft', 'topRight', 'bottomLeft', 'bottomRight'].reduce((s, k) => s + c.position[k].y, 0) / 4 - size / 2);
+    return found.filter(c => c.isValid && c.text).sort((a, b) => far(a) - far(b))[0]?.text || '';
+  }
+  function stopCamera() { run++; stream?.getTracks().forEach(t => t.stop()); stream = null; $('video').srcObject = null; $('cam').hidden = true; $('toasts').replaceChildren(); }
+  // Máy không cho trang mở camera thì dùng khung camera của Telegram như bản 2.9.0 (quét liên tục, chỉ rung).
+  function telegramCamera(text, onCode) {
+    if (!tg?.showScanQrPopup || !tg.isVersionAtLeast('6.4') || ['tdesktop', 'macos', 'weba', 'webk', 'web', 'unknown'].includes(tg.platform)) return note('Không mở được camera. Mở trang này trong Telegram trên điện thoại và cho phép dùng camera.', true);
+    try { tg.showScanQrPopup({ text }, code => { onCode(code); return mode === 'block' && BLOCK.test(block()) && block() === String(code).trim().toUpperCase(); }); } catch { note('Không mở được camera. Đóng trang rồi mở lại từ bot.', true); }
+  }
+  async function openCamera(kind, text, onCode) {
+    stopCamera(); mode = kind; last = ''; const mine = run;
+    try {
+      if (!zx) throw new Error('thiếu thư viện đọc QR');
+      const got = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+      if (mine !== run) return got.getTracks().forEach(t => t.stop());
+      stream = got; $('hint').textContent = text; $('camCount').textContent = kind === 'lot' ? `Đã quét ${lots.length} LOT` : ''; $('cam').hidden = false;
+      $('video').srcObject = got; await $('video').play();
+      got.getVideoTracks()[0].applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+      await readFrame(); // nạp thư viện; lỗi thì chuyển sang khung camera của Telegram
+    } catch { if (mine !== run) return; stopCamera(); return telegramCamera(text, onCode); }
+    while (mine === run) {
+      try { const code = await readFrame(); if (code && mine === run) onCode(code); } catch {}
+      await new Promise(done => setTimeout(done, 60));
+    }
+  }
+  $('scanLot').addEventListener('click', () => openCamera('lot', 'Đưa tem LOT vào khung', addLot));
+  $('scanBlock').addEventListener('click', () => openCamera('block', 'Đưa tem kệ vào khung', addBlock));
+  $('done').addEventListener('click', stopCamera);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopCamera(); });
   $('block').addEventListener('input', draw);
   $('clear').addEventListener('click', () => { lots = []; save(false); note('Đã xóa danh sách.'); draw(); });
   $('reuse').addEventListener('click', () => { lots = old; old = []; save(false); draw(); });
