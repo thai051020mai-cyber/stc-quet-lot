@@ -1,6 +1,7 @@
 <!doctype html>
 <!-- 2.9.0: trang quét LOT cần chuyển vị trí, mở trong Telegram (Mini App). Trang tĩnh: không khóa, không dữ liệu kho, không gọi STC.
      Camera chạy ngay trong trang (2.9.2). zxing-reader.js, zxing_reader.wasm: thư viện đọc QR zxing-wasm 3.1.9 (MIT), để cùng thư mục.
+     2.10.2: đọc số lượng in trên tem (dòng QLY) bằng bộ đọc chữ của trang chụp phiếu (phieu/doc-chu.js), chạy trên điện thoại. Chỉ để xem, không gửi về bot.
      Chỉ gửi danh sách mã đã quét về bot bằng Telegram.WebApp.sendData (tối đa 4096 byte). -->
 <html lang="vi">
 <head>
@@ -24,17 +25,19 @@ button:focus-visible,input:focus-visible{outline:2px solid var(--btn);outline-of
 ul{list-style:none;margin:0;padding:0}
 li{display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--card);font-variant-numeric:tabular-nums}
 li span{flex:1;overflow-wrap:anywhere}li i{font-style:normal;color:var(--hint);min-width:28px}
+li em{font-style:normal;font-weight:600;white-space:nowrap}li em.none{color:var(--hint);font-weight:400}
+#sum,#ocr{margin:4px 0 6px;color:var(--hint)}#ocr{font-size:14px}
 li button{background:none;color:var(--red);min-width:48px;padding:0}
 #clear{background:none;color:var(--red);padding:0}
 .head{display:flex;justify-content:space-between;align-items:center;margin-top:12px}.head h2{margin:0}
 #cam{position:fixed;inset:0;background:#000;color:#fff;z-index:2}
 #video{width:100%;height:100%;object-fit:cover;display:block}
 #aim{position:absolute;left:50%;top:44%;width:70vmin;height:70vmin;transform:translate(-50%,-50%);border:3px solid #fff;border-radius:18px;box-shadow:0 0 0 200vmax rgba(0,0,0,.35);pointer-events:none}
-#aim.ok{border-color:#4ade80}
-#hint{position:absolute;left:16px;top:16px;max-width:42%;font-size:15px;text-shadow:0 1px 3px #000}
+#aim.wide{width:92vmin;height:58vmin}#aim.ok{border-color:#4ade80}
+#hint{position:absolute;left:16px;top:16px;max-width:34%;font-size:15px;text-shadow:0 1px 3px #000}
 #toasts{position:absolute;right:12px;top:12px;width:min(56%,260px);display:flex;flex-direction:column;gap:6px;pointer-events:none}
 .toast{padding:8px 12px;border-radius:10px;background:#1b7f3b;font-size:14px;line-height:1.35;overflow-wrap:anywhere}
-.toast.dup{background:#8a5a00}.toast.bad{background:#b3261e}.toast b{display:block;font-size:16px}
+.toast.dup{background:#8a5a00}.toast.bad{background:#b3261e}.toast i{font-style:normal}.toast b{display:block;font-size:16px}
 #bar{position:absolute;left:0;right:0;bottom:0;display:flex;align-items:center;gap:12px;padding:14px 16px calc(14px + env(safe-area-inset-bottom));background:rgba(0,0,0,.6)}
 #camCount{flex:1;font-size:18px;font-weight:600}
 #done{background:#fff;color:#17212b;font-weight:600;min-width:112px}
@@ -47,8 +50,10 @@ li button{background:none;color:var(--red);min-width:48px;padding:0}
 <h2>LOT cần chuyển</h2>
 <button id="scanLot" class="main">Quét LOT</button>
 <p id="note" role="status">Camera mở suốt. Quét được LOT nào thì hiện thông báo LOT đó ở góc phải trên.</p>
+<p id="ocr" hidden></p>
 <button id="reuse" hidden></button>
 <div class="head" id="head" hidden><h2 id="count"></h2><button id="clear">Xóa hết</button></div>
+<p id="sum" hidden></p>
 <ul id="list"></ul>
 <button id="send" class="main" style="margin-top:20px" hidden></button>
 <div id="cam" hidden>
@@ -60,24 +65,73 @@ li button{background:none;color:var(--red);min-width:48px;padding:0}
 (() => {
   const tg = window.Telegram?.WebApp, $ = id => document.getElementById(id), KEY = 'quet-lot-v1', MAX = 4096;
   const BLOCK = /^[A-Z]{1,3}\d{1,2}-\d{1,3}$/, LOT = /^(?=.*\d)[A-Z0-9][A-Z0-9._\/-]{5,39}$/i;
-  let lots = [], old = [], last = '', lastAt = 0;
+  let qty = {}, lots = [], old = [], last = '', lastAt = 0;
   const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } };
-  const save = sent => { try { localStorage.setItem(KEY, JSON.stringify({ lots, sent })); } catch {} };
+  const save = sent => { try { localStorage.setItem(KEY, JSON.stringify({ lots, sent, qty })); } catch {} };
   const block = () => $('block').value.trim().toUpperCase();
   const payload = () => JSON.stringify({ v: 1, t: 'chuyenvitri', b: block(), l: lots });
   const bytes = text => new TextEncoder().encode(text).length;
   const note = (text, bad) => { $('note').textContent = text; $('note').className = bad ? 'bad' : ''; };
   const buzz = kind => { try { tg.HapticFeedback.notificationOccurred(kind); } catch {} };
 
+  // Số lượng in trên tem: chỉ để người quét xem. Khi chuyển, bot vẫn đọc số lượng trên STC.
+  const vn = n => n.toLocaleString('vi-VN', { maximumFractionDigits: 2 });
+  const waiting = new Map(), tries = {}; let ocr = null, job = 0;
+  const qtyText = lot => qty[lot] ? vn(qty[lot]) : ocr && [...waiting.values()].includes(lot) ? 'đang đọc' : 'chưa đọc';
+  const ocrNote = text => { $('ocr').hidden = !text; $('ocr').textContent = text; };
+  // "1,000" là một nghìn (cách STC ghi), "25.5" và "25,5" là số lẻ. Kiểu khác thì bỏ, không đoán.
+  function number(text) {
+    const t = text.replace(/[.,]+$/, '');
+    const n = /^\d{1,3}(,\d{3})+$/.test(t) ? Number(t.replace(/,/g, '')) : /^\d+([.,]\d{1,2})?$/.test(t) ? Number(t.replace(',', '.')) : 0;
+    return n > 0 ? n : 0;
+  }
+  const readQty = text => { const m = /[QO0][LTI1]Y\s*[:;.]?\s*(\d[\d.,]*)\s*\p{L}*\.?$/iu.exec(String(text).trim()); return m ? number(m[1]) : 0; };
+  // Chỉ nhận khi mã LOT in trên tem đọc ra đúng mã trong QR (chữ đủ rõ, đúng tem) và hai lần đọc dòng QLY giống nhau.
+  function labelQty(lot, items) {
+    const flat = t => String(t).toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!items.some(i => flat(i.t).endsWith(flat(lot)))) return 0;
+    const found = items.filter(i => readQty(i.t)); if (found.length !== 1) return 0;
+    const n = readQty(found[0].t); return found[0].t2 === undefined || readQty(found[0].t2) === n ? n : 0;
+  }
+  function startOcr() {
+    const dead = () => { ocr = null; waiting.clear(); ocrNote('Chưa đọc được số lượng trên tem (không tải được bộ đọc chữ). Vẫn quét và chuyển LOT bình thường.'); toastQty(); draw(); };
+    try { ocr = new Worker(new URL('phieu/doc-chu.js', location.href.split(/[?#]/)[0]), { type: 'module' }); } catch { return dead(); }
+    ocr.onerror = dead;
+    ocr.onmessage = ({ data: d }) => {
+      if (d.type === 'tai') return ocrNote(`Đang tải bộ đọc số lượng ${d.phan_tram}% (lần đầu khoảng 40 MB). Vẫn quét LOT được.`);
+      if (d.type === 'san-sang') return ocrNote('');
+      if (d.type === 'loi' && d.luc === 'khoi-dong') return dead();
+      if (d.type !== 'xong' && d.type !== 'loi') return;
+      const lot = waiting.get(d.ma); waiting.delete(d.ma); if (!lot || !lots.includes(lot)) return;
+      const n = d.type === 'xong' ? labelQty(lot, d.o) : 0; if (n) { qty[lot] = n; save(false); }
+      toastQty(lot); draw();
+    };
+    ocr.postMessage({ type: 'khoi-dong' });
+  }
+  function toastQty(lot) { document.querySelectorAll('.toast.ok i').forEach(i => { if (!lot || i.dataset.lot === lot) i.textContent = `Số lượng: ${qtyText(i.dataset.lot)}`; }); }
+  // Nắn phần chữ bên phải QR cho thẳng theo ba góc của QR rồi đưa đi đọc. Mỗi LOT thử tối đa 4 khung hình.
+  function askQty(code, frame) {
+    const lot = lots.find(l => l.toUpperCase() === code.trim().toUpperCase());
+    if (!ocr || !lot || !frame || qty[lot] || (tries[lot] || 0) >= 4 || [...waiting.values()].includes(lot)) return;
+    const { image, a, b, d } = frame, S = 260, W = 390, H = 299, c = document.createElement('canvas'), g = c.getContext('2d');
+    const ux = (b.x - a.x) / S, uy = (b.y - a.y) / S, vx = (d.x - a.x) / S, vy = (d.y - a.y) / S, det = ux * vy - uy * vx; if (!det) return;
+    const x = a.x + ux * S * 1.03 - vx * S * .1, y = a.y + uy * S * 1.03 - vy * S * .1; c.width = W; c.height = H;
+    g.imageSmoothingQuality = 'high'; g.setTransform(vy / det, -uy / det, -vx / det, ux / det, (vx * y - vy * x) / det, (uy * x - ux * y) / det); g.drawImage(image, 0, 0);
+    const label = g.getImageData(0, 0, W, H); tries[lot] = (tries[lot] || 0) + 1; waiting.set(++job, lot);
+    ocr.postMessage({ type: 'doc', ma: job, image: label }, [label.data.buffer]); toastQty(lot); draw();
+  }
+
   function draw() {
     $('head').hidden = !lots.length; $('count').textContent = `${lots.length} LOT đã quét`;
     $('reuse').hidden = !old.length || !!lots.length; $('reuse').textContent = `Dùng lại ${old.length} LOT của lần gửi trước`;
     $('list').replaceChildren(...lots.map((lot, i) => {
-      const li = document.createElement('li'), n = document.createElement('i'), s = document.createElement('span'), x = document.createElement('button');
-      n.textContent = i + 1; s.textContent = lot; x.textContent = 'Bỏ'; x.setAttribute('aria-label', `Bỏ LOT ${lot}`);
+      const li = document.createElement('li'), n = document.createElement('i'), s = document.createElement('span'), q = document.createElement('em'), x = document.createElement('button');
+      n.textContent = i + 1; s.textContent = lot; q.textContent = qtyText(lot); if (!qty[lot]) q.className = 'none'; x.textContent = 'Bỏ'; x.setAttribute('aria-label', `Bỏ LOT ${lot}`);
       x.addEventListener('click', () => { lots = lots.filter(l => l !== lot); save(false); draw(); });
-      li.append(n, s, x); return li;
+      li.append(n, s, q, x); return li;
     }).reverse());
+    const known = lots.filter(l => qty[l]), missing = lots.length - known.length;
+    $('sum').hidden = !known.length; $('sum').textContent = `Tổng số lượng: ${vn(known.reduce((t, l) => t + qty[l], 0))}` + (missing ? ` (chưa gồm ${missing} LOT chưa đọc)` : '');
     $('send').hidden = !lots.length || !BLOCK.test(block()); $('send').textContent = `Gửi ${lots.length} LOT sang ${block()}`;
   }
   // Camera thấy cùng một tem nhiều lần mỗi giây: bỏ qua lặp lại trong 2,5 giây.
@@ -88,9 +142,11 @@ li button{background:none;color:var(--red);min-width:48px;padding:0}
     buzz({ ok: 'success', dup: 'warning', bad: 'error' }[kind]);
     const box = document.createElement('div'), b = document.createElement('b');
     box.className = `toast ${kind}`; b.textContent = text; box.append(`${kind === 'ok' ? '✓ ' : ''}${title}`, b);
-    $('toasts').prepend(box); while ($('toasts').children.length > 3) $('toasts').lastChild.remove();
-    setTimeout(() => box.remove(), 2000);
-    if (kind === 'ok') { $('aim').className = 'ok'; setTimeout(() => { $('aim').className = ''; }, 300); }
+    $('toasts').prepend(box); while ($('toasts').children.length > 2) $('toasts').lastChild.remove();
+    // Đang đọc số lượng thì giữ thông báo thêm chút để kịp hiện số, tối đa 6 giây.
+    if (kind === 'ok' && mode === 'lot' && ocr) { const q = document.createElement('i'); q.dataset.lot = text; q.textContent = 'Số lượng: đang đọc'; box.append(q); }
+    const born = Date.now(), close = () => { const q = box.querySelector('i'); if (q && !qty[q.dataset.lot] && Date.now() - born < 6000) return setTimeout(close, 300); box.remove(); }; setTimeout(close, 2000);
+    if (kind === 'ok') { $('aim').classList.add('ok'); setTimeout(() => $('aim').classList.remove('ok'), 300); }
     $('camCount').textContent = mode === 'lot' ? `Đã quét ${lots.length} LOT` : '';
     note(`${title}: ${text}`, kind === 'bad');
   }
@@ -114,15 +170,20 @@ li button{background:none;color:var(--red);min-width:48px;padding:0}
   const zx = window.ZXingWASM; if (zx) zx.prepareZXingModule({ overrides: { locateFile: file => new URL(file, location.href.split(/[?#]/)[0]).href } });
 
   // Chỉ đọc vùng trong khung ngắm, và lấy mã gần tâm nhất: không nhận nhầm tem của thùng bên cạnh.
-  async function readFrame() {
-    const v = $('video'), w = v.videoWidth, h = v.videoHeight; if (!w || !h) return '';
+  async function readFrame(want) {
+    const v = $('video'), w = v.videoWidth, h = v.videoHeight; if (!w || !h) return null;
     const box = $('aim').getBoundingClientRect(), W = v.clientWidth, H = v.clientHeight, scale = Math.max(W / w, H / h);
-    const side = Math.min(box.width / scale, w, h), x = w / 2 + (box.left + box.width / 2 - W / 2) / scale - side / 2, y = h / 2 + (box.top + box.height / 2 - H / 2) / scale - side / 2;
-    const size = Math.min(900, Math.round(side)); canvas.width = canvas.height = size;
-    ctx.drawImage(v, Math.max(0, Math.min(x, w - side)), Math.max(0, Math.min(y, h - side)), side, side, 0, 0, size, size);
-    const found = await zx.readBarcodes(ctx.getImageData(0, 0, size, size), { formats: ['QRCode'], tryHarder: true, maxNumberOfSymbols: 6 });
-    const far = c => Math.hypot(['topLeft', 'topRight', 'bottomLeft', 'bottomRight'].reduce((s, k) => s + c.position[k].x, 0) / 4 - size / 2, ['topLeft', 'topRight', 'bottomLeft', 'bottomRight'].reduce((s, k) => s + c.position[k].y, 0) / 4 - size / 2);
-    return found.filter(c => c.isValid && c.text).sort((a, b) => far(a) - far(b))[0]?.text || '';
+    const cw = Math.min(box.width / scale, w), ch = Math.min(box.height / scale, h);
+    const x = Math.max(0, Math.min(w / 2 + (box.left + box.width / 2 - W / 2) / scale - cw / 2, w - cw)), y = Math.max(0, Math.min(h / 2 + (box.top + box.height / 2 - H / 2) / scale - ch / 2, h - ch));
+    const k = Math.min(1, 1100 / Math.max(cw, ch)), sw = Math.round(cw * k), sh = Math.round(ch * k); canvas.width = sw; canvas.height = sh;
+    const image = want && ocr && window.createImageBitmap ? await createImageBitmap(v).catch(() => null) : null; // giữ cả khung hình: chữ trên tem có thể nằm ngoài khung ngắm
+    ctx.drawImage(image || v, x, y, cw, ch, 0, 0, sw, sh);
+    const found = await zx.readBarcodes(ctx.getImageData(0, 0, sw, sh), { formats: ['QRCode'], tryHarder: true, maxNumberOfSymbols: 6 });
+    const far = c => Math.hypot(['topLeft', 'topRight', 'bottomLeft', 'bottomRight'].reduce((s, k) => s + c.position[k].x, 0) / 4 - sw / 2, ['topLeft', 'topRight', 'bottomLeft', 'bottomRight'].reduce((s, k) => s + c.position[k].y, 0) / 4 - sh / 2);
+    const best = found.filter(c => c.isValid && c.text).sort((a, b) => far(a) - far(b))[0];
+    if (!best) { image?.close(); return null; }
+    const at = p => ({ x: x + p.x / k, y: y + p.y / k });
+    return { text: best.text, frame: image && { image, a: at(best.position.topLeft), b: at(best.position.topRight), d: at(best.position.bottomLeft) } };
   }
   function stopCamera() { run++; stream?.getTracks().forEach(t => t.stop()); stream = null; $('video').srcObject = null; $('cam').hidden = true; $('toasts').replaceChildren(); }
   // Máy không cho trang mở camera thì dùng khung camera của Telegram như bản 2.9.0 (quét liên tục, chỉ rung).
@@ -131,36 +192,40 @@ li button{background:none;color:var(--red);min-width:48px;padding:0}
     try { tg.showScanQrPopup({ text }, code => { onCode(code); return mode === 'block' && BLOCK.test(block()) && block() === String(code).trim().toUpperCase(); }); } catch { note('Không mở được camera. Đóng trang rồi mở lại từ bot.', true); }
   }
   async function openCamera(kind, text, onCode) {
-    stopCamera(); mode = kind; last = ''; const mine = run;
+    stopCamera(); mode = kind; last = ''; for (const l in tries) delete tries[l]; const mine = run;
     try {
       if (!zx) throw new Error('thiếu thư viện đọc QR');
       const got = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
       if (mine !== run) return got.getTracks().forEach(t => t.stop());
-      stream = got; $('hint').textContent = text; $('camCount').textContent = kind === 'lot' ? `Đã quét ${lots.length} LOT` : ''; $('cam').hidden = false;
+      stream = got; $('hint').textContent = text; $('aim').className = kind === 'lot' ? 'wide' : ''; $('camCount').textContent = kind === 'lot' ? `Đã quét ${lots.length} LOT` : ''; $('cam').hidden = false;
       $('video').srcObject = got; await $('video').play();
       got.getVideoTracks()[0].applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
       await readFrame(); // nạp thư viện; lỗi thì chuyển sang khung camera của Telegram
     } catch { if (mine !== run) return; stopCamera(); return telegramCamera(text, onCode); }
     while (mine === run) {
-      try { const code = await readFrame(); if (code && mine === run) onCode(code); } catch {}
+      try {
+        const got = await readFrame(kind === 'lot');
+        if (got && mine === run) { onCode(got.text); if (kind === 'lot') askQty(got.text, got.frame); }
+        got?.frame?.image.close();
+      } catch {}
       await new Promise(done => setTimeout(done, 60));
     }
   }
-  $('scanLot').addEventListener('click', () => openCamera('lot', 'Đưa tem LOT vào khung', addLot));
+  $('scanLot').addEventListener('click', () => openCamera('lot', 'Đưa trọn tem LOT vào khung', addLot));
   $('scanBlock').addEventListener('click', () => openCamera('block', 'Đưa tem kệ vào khung', addBlock));
   $('done').addEventListener('click', stopCamera);
   document.addEventListener('visibilitychange', () => { if (document.hidden) stopCamera(); });
   $('block').addEventListener('input', draw);
-  $('clear').addEventListener('click', () => { lots = []; save(false); note('Đã xóa danh sách.'); draw(); });
+  $('clear').addEventListener('click', () => { lots = []; qty = {}; save(false); note('Đã xóa danh sách.'); draw(); });
   $('reuse').addEventListener('click', () => { lots = old; old = []; save(false); draw(); });
   $('send').addEventListener('click', () => {
     if (!lots.length || !BLOCK.test(block())) return;
     save(true);
     try { tg.sendData(payload()); } catch { save(false); note('Không gửi được. Mở trang này bằng nút Quét LOT trong bot.', true); }
   });
-  const kept = load(); if (Array.isArray(kept.lots)) kept.sent ? old = kept.lots : lots = kept.lots;
+  const kept = load(); if (kept.qty && typeof kept.qty === 'object') qty = kept.qty; if (Array.isArray(kept.lots)) kept.sent ? old = kept.lots : lots = kept.lots;
   try { tg.ready(); tg.expand(); } catch {}
-  draw();
+  draw(); startOcr();
 })();
 </script>
 </body>
